@@ -20,7 +20,7 @@ for i in range(1, number + 1):
 
     item = input("Enter item name: ").title()
 
-    if item in menu:
+    if item not in menu:
         print("Item not available!")
         continue
 

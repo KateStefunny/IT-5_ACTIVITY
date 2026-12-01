@@ -1,6 +1,3 @@
-#The canteen needs a billing system that calculates 
-#the total cost of purchased items, applies discounts, 
-#and determines the customer's change. Use the given dictionary
 
 menu = {
     "Burger": 85,
@@ -10,8 +7,38 @@ menu = {
 }
 
 orders = {
-    "Burger": 3,
-    "Fries": 3,
-    "Chicken": 1,
+    "Burger": 2,
+    "Fries": 1,
     "Drink": 2
 }
+
+total = 0
+
+print("===== BILLING SUMMARY =====")
+
+for item, quantity in orders.items():
+    subtotal = menu[item] * quantity
+    total += subtotal
+
+    print(item, "x", quantity, "=", subtotal)
+
+print("\nSubtotal:", total)
+
+discount = 0
+
+if total >= 500:
+    discount = total * 0.10
+
+print("Discount:", discount)
+
+final_total = total - discount
+
+print("Total Amount:", final_total)
+
+payment = float(input("\nEnter payment: "))
+
+if payment < final_total:
+    print("Insufficient payment!")
+else:
+    change = payment - final_total
+    print("Change:", change)

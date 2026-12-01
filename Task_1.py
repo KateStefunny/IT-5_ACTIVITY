@@ -20,7 +20,7 @@ for i in range(1, number + 1):#should be for i in range (1, number + 1)
 
     item = input("Enter item name: ").title()
 
-    if item not  in  menu:#it should be (if item not in menu)if the user enters a valid item , it prints "Item not available!" and skips the order.
+    if item not in  menu:#it should be (if item not in menu)if the user enters a valid item , it prints "Item not available!" and skips the order.
         print("Item not available!")
         continue
 

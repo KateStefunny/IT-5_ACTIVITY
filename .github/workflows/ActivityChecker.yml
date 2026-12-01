@@ -1,0 +1,929 @@
+name: Activity Checker
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to grade (leave blank to grade ALL open PRs)"
+        required: false
+        default: ""
+        type: string
+      post_comments:
+        description: "Post/update the 100-point grade comment on each PR"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  grade-pull-requests:
+    name: Grade Pull Requests (100 pts)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout base repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch PR submission files
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_EVENT_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          python - <<'PYEOF'
+          import base64
+          import io
+          import json
+          import os
+          import subprocess
+          import sys
+          import tarfile
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          event_name = os.environ["EVENT_NAME"]
+          runner_temp = os.environ.get("RUNNER_TEMP", "/tmp")
+          work_root = os.path.join(runner_temp, "pr_grading")
+          os.makedirs(work_root, exist_ok=True)
+
+          def gh_get(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "it5-pr-autograder",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          prs = []
+          if event_name == "pull_request_target":
+              pr_num = os.environ["PR_EVENT_NUMBER"].strip()
+              prs.append(gh_get(f"https://api.github.com/repos/{repo}/pulls/{pr_num}"))
+          else:
+              input_pr = os.environ.get("INPUT_PR_NUMBER", "").strip().lstrip("#")
+              if input_pr:
+                  prs.append(gh_get(f"https://api.github.com/repos/{repo}/pulls/{input_pr}"))
+              else:
+                  page = 1
+                  while True:
+                      batch = gh_get(
+                          f"https://api.github.com/repos/{repo}/pulls?state=open&per_page=100&page={page}"
+                      )
+                      if not batch:
+                          break
+                      prs.extend(batch)
+                      if len(batch) < 100:
+                          break
+                      page += 1
+                  prs.sort(key=lambda p: p["number"])
+
+          print(f"Found {len(prs)} pull request(s) to grade.")
+
+          auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+          manifest = []
+
+          for pr in prs:
+              num = pr["number"]
+              pr_dir = os.path.join(work_root, f"pr_{num}")
+              os.makedirs(pr_dir, exist_ok=True)
+              fetch_error = ""
+
+              try:
+                  fetch_cmd = [
+                      "git",
+                      "-c",
+                      f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth_b64}",
+                      "fetch",
+                      "--no-tags",
+                      "--depth=1",
+                      "origin",
+                      f"refs/pull/{num}/head",
+                  ]
+                  res = subprocess.run(fetch_cmd, capture_output=True, text=True, timeout=60)
+                  if res.returncode != 0:
+                      raise RuntimeError(res.stderr.strip() or f"git fetch failed ({res.returncode})")
+
+                  arch = subprocess.run(
+                      ["git", "archive", "--format=tar", "FETCH_HEAD"],
+                      capture_output=True,
+                      timeout=60,
+                  )
+                  if arch.returncode != 0:
+                      raise RuntimeError(arch.stderr.decode("utf-8", errors="replace").strip())
+
+                  with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
+                      try:
+                          tf.extractall(path=pr_dir, filter="data")
+                      except TypeError:
+                          for member in tf.getmembers():
+                              target_path = os.path.abspath(os.path.join(pr_dir, member.name))
+                              if not target_path.startswith(os.path.abspath(pr_dir)):
+                                  continue
+                              if member.isfile() or member.isdir():
+                                  tf.extract(member, path=pr_dir)
+                  print(f"Extracted PR #{num} ({pr['title']}) by @{pr['user']['login']}")
+              except Exception as exc:
+                  fetch_error = str(exc)
+                  print(f"Warning: failed to fetch PR #{num}: {fetch_error}")
+
+              manifest.append({
+                  "number": num,
+                  "title": pr.get("title", ""),
+                  "author": pr.get("user", {}).get("login", "unknown"),
+                  "html_url": pr.get("html_url", ""),
+                  "head_sha": pr.get("head", {}).get("sha", ""),
+                  "dir": pr_dir,
+                  "fetch_error": fetch_error,
+              })
+
+          manifest_path = os.path.join(work_root, "manifest.json")
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          PYEOF
+
+      - name: Grade PR submissions (100-point rubric)
+        run: |
+          python - <<'PYEOF'
+          import ast
+          import json
+          import os
+          import py_compile
+          import re
+          import subprocess
+          import sys
+
+          # ------------------------------------------------------------------
+          # 100-Point Rubric Breakdown:
+          #   Task 1 (Task_1.py): 30 points (8 + 7 + 7 + 8)
+          #   Task 2 (Task_2.py): 30 points (14 + 8 + 8)
+          #   Task 3 (Task_3.py): 40 points (14 + 10 + 10 + 6)
+          #   Total:             100 points
+          # ------------------------------------------------------------------
+          POINTS = {
+              "1.2": 8,
+              "1.3": 7,
+              "1.4": 7,
+              "1.5": 8,
+              "2.2": 14,
+              "2.3": 8,
+              "2.4": 8,
+              "3.2": 14,
+              "3.3": 10,
+              "3.4": 10,
+              "3.5": 6,
+          }
+          assert sum(POINTS.values()) == 100
+
+          CLEAN_ENV = {
+              "PATH": os.environ.get("PATH", ""),
+              "PYTHONUTF8": "1",
+              "PYTHONIOENCODING": "utf-8",
+              "HOME": os.environ.get("HOME", "/tmp"),
+              "LANG": "C.UTF-8",
+          }
+          if "SYSTEMROOT" in os.environ:
+              CLEAN_ENV["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
+          def find_task_file(pr_dir, task_num):
+              exact = os.path.join(pr_dir, f"Task_{task_num}.py")
+              if os.path.isfile(exact):
+                  return exact, f"Task_{task_num}.py"
+
+              pat = re.compile(rf"^task[\s_\-]*{task_num}\.py$", re.I)
+              # Check root directory case-insensitively
+              for entry in sorted(os.listdir(pr_dir)):
+                  full = os.path.join(pr_dir, entry)
+                  if os.path.isfile(full) and pat.match(entry):
+                      return full, entry
+
+              # Fallback: search subdirectories (excluding .git / .github / __pycache__)
+              for root, dirs, files in os.walk(pr_dir):
+                  dirs[:] = [d for d in dirs if d not in (".git", ".github", "__pycache__")]
+                  for fn in sorted(files):
+                      if pat.match(fn):
+                          full = os.path.join(root, fn)
+                          rel = os.path.relpath(full, pr_dir).replace("\\", "/")
+                          return full, rel
+              return None, f"Task_{task_num}.py"
+
+          def run_script(file_path, cwd, stdin_data, timeout=5):
+              try:
+                  proc = subprocess.run(
+                      [sys.executable, file_path],
+                      input=stdin_data,
+                      cwd=cwd,
+                      env=CLEAN_ENV,
+                      text=True,
+                      capture_output=True,
+                      timeout=timeout,
+                      encoding="utf-8",
+                      errors="replace",
+                  )
+                  err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+                  short_err = err_lines[-1] if err_lines else ""
+                  return proc.returncode, proc.stdout, short_err
+              except subprocess.TimeoutExpired:
+                  return -1, "", f"Timed out after {timeout}s (infinite loop or unexpected extra input prompt)."
+
+          def get_summary_section(output):
+              head = output[:600]
+              menu_end = 0
+              for pat in (
+                  r"\bburger\b[^\n]{0,12}\b85\b",
+                  r"\bfries\b[^\n]{0,12}\b45\b",
+                  r"\bdrink\b[^\n]{0,12}\b30\b",
+                  r"\bchicken\b[^\n]{0,12}\b120\b",
+              ):
+                  m_menu = re.search(pat, head, re.I)
+                  if m_menu and m_menu.end() > menu_end:
+                      menu_end = m_menu.end()
+              tail = output[menu_end:]
+              for hdr in (
+                  r"order\s*summary",
+                  r"(?:your\s*orders?|receipt|billing\s*(?:summary|details?|statement)?|bill\s*summary|summary)",
+              ):
+                  m = re.search(hdr, tail, re.I)
+                  if m:
+                      return tail[m.start():]
+              lines = []
+              for line in tail.splitlines():
+                  if re.search(r"not available|invalid", line, re.I):
+                      continue
+                  lines.append(line)
+              return "\n".join(lines)
+
+          def has_order_item(summary, item, qty):
+              p1 = rf"\b{re.escape(item)}\b\s*(?:[x×:\-\(]\s*)?{qty}\b"
+              p2 = rf"\b{qty}\s*(?:[x×]\s*)?{re.escape(item)}\b"
+              return any(re.search(p1, line, re.I) or re.search(p2, line, re.I) for line in summary.splitlines())
+
+          def item_in_summary(summary, item):
+              for line in summary.splitlines():
+                  if re.search(r"not available|invalid", line, re.I):
+                      continue
+                  if re.search(rf"\b{re.escape(item)}\b", line, re.I):
+                      return True
+              return False
+
+          def extract_numbers(text):
+              nums, percents = [], []
+              for m in re.finditer(r"(?<![0-9.])(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(\s*%)?", text):
+                  val = float(m.group(1).replace(",", ""))
+                  if m.group(2):
+                      percents.append(val)
+                  else:
+                      nums.append(val)
+              return nums, percents
+
+          def has_num(nums, target, tol=0.05):
+              return any(abs(n - target) <= tol for n in nums)
+
+          def find_valid_totals(nums, percents, subtotal, payment, require_discount=True):
+              candidates = []
+              seen = set()
+              for f in nums:
+                  if require_discount:
+                      if not (0 < f < subtotal - 0.01):
+                          continue
+                  else:
+                      if not (0 < f <= subtotal + 0.05):
+                          continue
+                  key = round(f, 2)
+                  if key in seen:
+                      continue
+                  discount_amt = max(0.0, subtotal - f)
+                  discount_pct = (discount_amt / subtotal) * 100.0
+                  expected_change = payment - f
+                  has_change = has_num(nums, expected_change, tol=0.05)
+                  if discount_amt <= 0.05 and not require_discount:
+                      has_discount = True
+                  else:
+                      has_discount = (
+                          has_num(nums, discount_amt, tol=0.05)
+                          or has_num(percents, discount_pct, tol=0.15)
+                      )
+                  if has_change and has_discount:
+                      seen.add(key)
+                      candidates.append(f)
+              return candidates
+
+          def check_insufficient_output(rc, out, err):
+              warned = bool(re.search(
+                  r"insufficient|not enough|lack|short|kulang|less|need|low|invalid|unable|failed|cannot|deficit",
+                  out,
+                  re.I,
+              ))
+              bogus_positive_change = bool(re.search(
+                  r"change\s*[:=\-]?\s*(?:php|p|₱|\$)?\s*[1-9]\d*(?:,\d{3})*(?:\.\d+)?",
+                  out,
+                  re.I,
+              ))
+              # Accept either single prompt (rc == 0) or retry loop that rejected 1 and hit EOF
+              clean_stop = (rc == 0) or ("EOFError" in err)
+              return clean_stop and warned and not bogus_positive_change
+
+          def make_check(code, name, passed, max_pts, detail):
+              return {
+                  "code": code,
+                  "name": name,
+                  "passed": passed,
+                  "earned": max_pts if passed else 0,
+                  "max_points": max_pts,
+                  "detail": detail,
+              }
+
+          def grade_task1(pr_dir):
+              file_path, rel_name = find_task_file(pr_dir, 1)
+              checks = []
+              syntax_ok = False
+
+              if not file_path:
+                  checks.append(make_check("1.1", "File & Syntax (prereq)", False, 0, "Task_1.py not found."))
+              else:
+                  try:
+                      py_compile.compile(file_path, doraise=True)
+                      syntax_ok = True
+                      checks.append(make_check("1.1", "File & Syntax (prereq)", True, 0, f"`{rel_name}` compiled cleanly."))
+                  except py_compile.PyCompileError as exc:
+                      checks.append(make_check("1.1", "File & Syntax (prereq)", False, 0, f"Syntax error in `{rel_name}`: {exc.msg}"))
+
+              if not syntax_ok:
+                  for code, label in [
+                      ("1.2", "Loop Range & Valid Menu Items"),
+                      ("1.3", "Reject Invalid Menu Item"),
+                      ("1.4", "Reject Zero & Negative Quantity"),
+                      ("1.5", "Accumulate Duplicate Orders"),
+                  ]:
+                      checks.append(make_check(code, label, False, POINTS[code], "Skipped due to file/syntax error."))
+                  return checks
+
+              # 1.2 Loop range + valid menu check
+              rc, out, err = run_script(file_path, pr_dir, "2\nBurger\n2\nFries\n3\n")
+              summary = get_summary_section(out)
+              not_avail = bool(re.search(r"not available", out, re.I))
+              ok = rc == 0 and not not_avail and has_order_item(summary, "Burger", 2) and has_order_item(summary, "Fries", 3)
+              if ok:
+                  detail = "Accepted all 2 order attempts (Burger x 2, Fries x 3)."
+              else:
+                  reasons = []
+                  if rc != 0:
+                      reasons.append(f"exit code {rc} ({err or 'runtime error'})")
+                  if not_avail:
+                      reasons.append("printed 'not available' for valid items (check `if item not in menu:`)")
+                  if not has_order_item(summary, "Burger", 2):
+                      reasons.append("missing 'Burger x 2'")
+                  if not has_order_item(summary, "Fries", 3):
+                      reasons.append("missing 'Fries x 3' (check `range(1, number + 1)`)")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("1.2", "Loop Range & Valid Menu Items", ok, POINTS["1.2"], detail))
+
+              # 1.3 Invalid menu item rejected
+              rc, out, err = run_script(file_path, pr_dir, "2\nPizza\nDrink\n4\n")
+              summary = get_summary_section(out)
+              warned = bool(re.search(r"not available|unavailable|invalid|not in|not on|not found", out, re.I))
+              ok = rc == 0 and warned and has_order_item(summary, "Drink", 4) and not item_in_summary(summary, "Pizza")
+              if ok:
+                  detail = "Rejected invalid item 'Pizza' and recorded 'Drink x 4'."
+              else:
+                  reasons = []
+                  if rc != 0:
+                      reasons.append(f"exit code {rc} ({err or 'runtime error'})")
+                  if not warned:
+                      reasons.append("missing 'not available' warning for 'Pizza'")
+                  if item_in_summary(summary, "Pizza"):
+                      reasons.append("'Pizza' appeared in summary")
+                  if not has_order_item(summary, "Drink", 4):
+                      reasons.append("missing 'Drink x 4'")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("1.3", "Reject Invalid Menu Item", ok, POINTS["1.3"], detail))
+
+              # 1.4 Zero & negative quantities rejected
+              rc, out, err = run_script(file_path, pr_dir, "3\nBurger\n0\nFries\n-2\nChicken\n1\n")
+              summary = get_summary_section(out)
+              warned = bool(re.search(r"invalid|greater than|positive|must be|at least|cannot|error", out, re.I))
+              ok = (
+                  rc == 0
+                  and warned
+                  and has_order_item(summary, "Chicken", 1)
+                  and not item_in_summary(summary, "Burger")
+                  and not item_in_summary(summary, "Fries")
+              )
+              if ok:
+                  detail = "Rejected quantities 0 and -2; kept 'Chicken x 1'."
+              else:
+                  reasons = []
+                  if rc != 0:
+                      reasons.append(f"exit code {rc} ({err or 'runtime error'})")
+                  if not warned:
+                      reasons.append("missing invalid quantity warning")
+                  if item_in_summary(summary, "Burger"):
+                      reasons.append("accepted quantity 0 (check `if quantity <= 0:`)")
+                  if item_in_summary(summary, "Fries"):
+                      reasons.append("accepted negative quantity -2")
+                  if not has_order_item(summary, "Chicken", 1):
+                      reasons.append("missing 'Chicken x 1'")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("1.4", "Reject Zero & Negative Quantity", ok, POINTS["1.4"], detail))
+
+              # 1.5 Duplicate item order accumulation
+              rc, out, err = run_script(file_path, pr_dir, "3\nBurger\n2\nDrink\n1\nburger\n3\n")
+              summary = get_summary_section(out)
+              ok = rc == 0 and has_order_item(summary, "Burger", 5) and has_order_item(summary, "Drink", 1)
+              if ok:
+                  detail = "Accumulated duplicate 'Burger' orders (2 + 3 = 5) and kept 'Drink x 1'."
+              else:
+                  reasons = []
+                  if rc != 0:
+                      reasons.append(f"exit code {rc} ({err or 'runtime error'})")
+                  if not has_order_item(summary, "Burger", 5):
+                      reasons.append("expected 'Burger x 5' (accumulate duplicates instead of overwriting)")
+                  if not has_order_item(summary, "Drink", 1):
+                      reasons.append("missing 'Drink x 1'")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("1.5", "Accumulate Duplicate Orders", ok, POINTS["1.5"], detail))
+
+              return checks
+
+          def grade_task2(pr_dir):
+              file_path, rel_name = find_task_file(pr_dir, 2)
+              checks = []
+              syntax_ok = False
+
+              if not file_path:
+                  checks.append(make_check("2.1", "File, Syntax & Structure (prereq)", False, 0, "Task_2.py not found."))
+              else:
+                  try:
+                      py_compile.compile(file_path, doraise=True)
+                      with open(file_path, encoding="utf-8", errors="replace") as f:
+                          tree = ast.parse(f.read(), filename=rel_name)
+                      loaded = {
+                          node.id for node in ast.walk(tree)
+                          if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                      }
+                      missing = []
+                      if "menu" not in loaded:
+                          missing.append("`menu` unused")
+                      if "orders" not in loaded:
+                          missing.append("`orders` unused")
+                      if "input" not in loaded:
+                          missing.append("`input()` unused")
+                      if not missing:
+                          syntax_ok = True
+                          checks.append(make_check("2.1", "File, Syntax & Structure (prereq)", True, 0, f"`{rel_name}` compiles and uses `menu`, `orders`, and `input()`."))
+                      else:
+                          checks.append(make_check("2.1", "File, Syntax & Structure (prereq)", False, 0, "; ".join(missing)))
+                  except (py_compile.PyCompileError, SyntaxError) as exc:
+                      checks.append(make_check("2.1", "File, Syntax & Structure (prereq)", False, 0, f"Syntax error in `{rel_name}`: {exc}"))
+
+              if not syntax_ok:
+                  for code, label in [
+                      ("2.2", "Subtotal (570), Discount & Change"),
+                      ("2.3", "Dynamic Payment Input (2000)"),
+                      ("2.4", "Insufficient Payment Handling"),
+                  ]:
+                      checks.append(make_check(code, label, False, POINTS[code], "Skipped due to file/syntax/structure error."))
+                  return checks
+
+              # 2.2 Billing math for payment 1000
+              rc1, out1, err1 = run_script(file_path, pr_dir, "1000\n")
+              nums1, pcts1 = extract_numbers(out1)
+              has_sub = has_num(nums1, 570.0, tol=0.05)
+              cands = find_valid_totals(nums1, pcts1, 570.0, 1000.0, require_discount=True) if (rc1 == 0 and has_sub) else []
+              ok2 = rc1 == 0 and bool(out1.strip()) and has_sub and len(cands) > 0
+              if ok2:
+                  f_val = cands[0]
+                  d_val = 570.0 - f_val
+                  detail = f"Subtotal 570.00, discount {d_val:.2f} ({d_val / 570.0 * 100:.1f}%), total {f_val:.2f}, change {1000.0 - f_val:.2f}."
+              else:
+                  reasons = []
+                  if rc1 != 0:
+                      reasons.append(f"exit code {rc1} ({err1 or 'runtime error'})")
+                  elif not out1.strip():
+                      reasons.append("produced no output")
+                  elif not has_sub:
+                      reasons.append("expected subtotal 570 in output")
+                  else:
+                      reasons.append("subtotal 570 found, but no consistent discounted total (< 570), discount, and change detected")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("2.2", "Subtotal (570), Discount & Change", ok2, POINTS["2.2"], detail))
+
+              # 2.3 Dynamic payment 2000
+              rc2, out2, err2 = run_script(file_path, pr_dir, "2000\n")
+              nums2, _ = extract_numbers(out2)
+              matched = [f for f in cands if has_num(nums2, f, tol=0.05) and has_num(nums2, 2000.0 - f, tol=0.05)]
+              ok3 = rc2 == 0 and len(matched) > 0
+              if ok3:
+                  f_val = matched[0]
+                  detail = f"Change updated dynamically to {2000.0 - f_val:.2f} for payment 2000."
+              else:
+                  if rc2 != 0:
+                      detail = f"Exit code {rc2} ({err2 or 'runtime error'})."
+                  elif not cands:
+                      detail = "Could not verify dynamic change without a valid discounted total from check 2.2."
+                  else:
+                      detail = "Change did not update for payment 2000."
+              checks.append(make_check("2.3", "Dynamic Payment Input (2000)", ok3, POINTS["2.3"], detail))
+
+              # 2.4 Insufficient payment 1
+              rc3, out3, err3 = run_script(file_path, pr_dir, "1\n")
+              ok4 = check_insufficient_output(rc3, out3, err3)
+              if ok4:
+                  detail = "Handled insufficient payment (1) with a warning and no positive change."
+              else:
+                  if rc3 != 0 and "EOFError" not in err3:
+                      detail = f"Exit code {rc3} ({err3 or 'runtime error'})."
+                  else:
+                      detail = "Expected an insufficient payment warning without printing a positive change."
+              checks.append(make_check("2.4", "Insufficient Payment Handling", ok4, POINTS["2.4"], detail))
+
+              return checks
+
+          def grade_task3(pr_dir):
+              file_path, rel_name = find_task_file(pr_dir, 3)
+              checks = []
+              syntax_ok = False
+
+              if not file_path:
+                  checks.append(make_check("3.1", "File, Syntax & I/O (prereq)", False, 0, "Task_3.py not found."))
+              else:
+                  try:
+                      py_compile.compile(file_path, doraise=True)
+                      with open(file_path, encoding="utf-8", errors="replace") as f:
+                          tree = ast.parse(f.read(), filename=rel_name)
+                      loaded = {
+                          node.id for node in ast.walk(tree)
+                          if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                      }
+                      if tree.body and "input" in loaded and "print" in loaded:
+                          syntax_ok = True
+                          checks.append(make_check("3.1", "File, Syntax & I/O (prereq)", True, 0, f"`{rel_name}` compiles and uses interactive I/O."))
+                      else:
+                          checks.append(make_check("3.1", "File, Syntax & I/O (prereq)", False, 0, f"`{rel_name}` appears unimplemented."))
+                  except (py_compile.PyCompileError, SyntaxError) as exc:
+                      checks.append(make_check("3.1", "File, Syntax & I/O (prereq)", False, 0, f"Syntax error in `{rel_name}`: {exc}"))
+
+              if not syntax_ok:
+                  for code, label in [
+                      ("3.2", "End-to-End Order & Billing (570)"),
+                      ("3.3", "Duplicate Orders & Dynamic Payment"),
+                      ("3.4", "Invalid Item & Quantity Validation"),
+                      ("3.5", "Insufficient Payment Handling"),
+                  ]:
+                      checks.append(make_check(code, label, False, POINTS[code], "Skipped due to file/syntax/implementation error."))
+                  return checks
+
+              # 3.2 End-to-end ordering + billing (subtotal 570, payment 1000)
+              rc, out, err = run_script(file_path, pr_dir, "4\nBurger\n3\nFries\n3\nChicken\n1\nDrink\n2\n1000\n")
+              summary = get_summary_section(out)
+              nums, pcts = extract_numbers(summary)
+              items_ok = (
+                  has_order_item(summary, "Burger", 3)
+                  and has_order_item(summary, "Fries", 3)
+                  and has_order_item(summary, "Chicken", 1)
+                  and has_order_item(summary, "Drink", 2)
+              )
+              has_sub = has_num(nums, 570.0, tol=0.05)
+              cands_570 = find_valid_totals(nums, pcts, 570.0, 1000.0, require_discount=True) if (rc == 0 and has_sub) else []
+              ok = rc == 0 and items_ok and has_sub and len(cands_570) > 0
+              if ok:
+                  f_val = cands_570[0]
+                  detail = f"Recorded all 4 items, subtotal 570.00, total {f_val:.2f}, change {1000.0 - f_val:.2f}."
+              else:
+                  reasons = []
+                  if rc != 0:
+                      reasons.append(f"exit code {rc} ({err or 'runtime error'})")
+                  else:
+                      if not items_ok:
+                          reasons.append("order summary missing expected items (Burger x 3, Fries x 3, Chicken x 1, Drink x 2)")
+                      if not has_sub:
+                          reasons.append("expected subtotal 570")
+                      elif not cands_570:
+                          reasons.append("missing consistent discounted total (< 570), discount, and change")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("3.2", "End-to-End Order & Billing (570)", ok, POINTS["3.2"], detail))
+
+              # 3.3 Duplicate accumulation + dynamic payment (subtotal 570, payment 2000)
+              rc, out, err = run_script(file_path, pr_dir, "5\nBurger\n2\nFries\n3\nChicken\n1\nDrink\n2\nburger\n1\n2000\n")
+              summary = get_summary_section(out)
+              nums, pcts = extract_numbers(summary)
+              accum_ok = has_order_item(summary, "Burger", 3) and has_num(nums, 570.0, tol=0.05)
+              if cands_570:
+                  matched = [f for f in cands_570 if has_num(nums, f, tol=0.05) and has_num(nums, 2000.0 - f, tol=0.05)]
+              else:
+                  matched = find_valid_totals(nums, pcts, 570.0, 2000.0, require_discount=True)
+              ok = rc == 0 and accum_ok and len(matched) > 0
+              if ok:
+                  f_val = matched[0]
+                  detail = f"Accumulated duplicate 'Burger' (2 + 1 = 3), subtotal 570.00, change {2000.0 - f_val:.2f}."
+              else:
+                  reasons = []
+                  if rc != 0:
+                      reasons.append(f"exit code {rc} ({err or 'runtime error'})")
+                  else:
+                      if not has_order_item(summary, "Burger", 3):
+                          reasons.append("duplicate 'Burger' orders (2 + 1) did not accumulate to 3")
+                      if not has_num(nums, 570.0, tol=0.05):
+                          reasons.append("subtotal did not equal 570")
+                      elif not matched:
+                          reasons.append("billing total/change did not match payment 2000")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("3.3", "Duplicate Orders & Dynamic Payment", ok, POINTS["3.3"], detail))
+
+              # 3.4 Invalid item & quantity validation (subtotal 240, payment 500)
+              rc, out, err = run_script(file_path, pr_dir, "4\nPizza\nBurger\n0\nFries\n-1\nChicken\n2\n500\n")
+              summary = get_summary_section(out)
+              nums, pcts = extract_numbers(summary)
+              item_ok = (
+                  has_order_item(summary, "Chicken", 2)
+                  and not item_in_summary(summary, "Pizza")
+                  and not item_in_summary(summary, "Burger")
+                  and not item_in_summary(summary, "Fries")
+              )
+              has_sub = has_num(nums, 240.0, tol=0.05)
+              cands_240 = find_valid_totals(nums, pcts, 240.0, 500.0, require_discount=False) if (rc == 0 and has_sub) else []
+              ok = rc == 0 and item_ok and has_sub and len(cands_240) > 0
+              if ok:
+                  f_val = cands_240[0]
+                  detail = f"Rejected invalid item/quantities; billed Chicken x 2 (subtotal 240.00, total {f_val:.2f}, change {500.0 - f_val:.2f})."
+              else:
+                  reasons = []
+                  if rc != 0:
+                      reasons.append(f"exit code {rc} ({err or 'runtime error'})")
+                  else:
+                      if not item_ok:
+                          reasons.append("invalid item ('Pizza') or invalid quantities (0, -1) were not rejected")
+                      if not has_sub:
+                          reasons.append("expected subtotal 240 for Chicken x 2")
+                      elif not cands_240:
+                          reasons.append("billing total/change for payment 500 was inconsistent with subtotal 240")
+                  detail = "; ".join(reasons)
+              checks.append(make_check("3.4", "Invalid Item & Quantity Validation", ok, POINTS["3.4"], detail))
+
+              # 3.5 Insufficient payment (subtotal 120, payment 1)
+              rc, out, err = run_script(file_path, pr_dir, "1\nChicken\n1\n1\n")
+              ok = check_insufficient_output(rc, out, err)
+              if ok:
+                  detail = "Handled insufficient payment (1 for Chicken x 1) with a warning and no positive change."
+              else:
+                  if rc != 0 and "EOFError" not in err:
+                      detail = f"Exit code {rc} ({err or 'runtime error'})."
+                  else:
+                      detail = "Expected an insufficient payment warning without printing a positive change."
+              checks.append(make_check("3.5", "Insufficient Payment Handling", ok, POINTS["3.5"], detail))
+
+              return checks
+
+          def rating_label(score):
+              if score >= 90:
+                  return "🌟 Excellent"
+              if score >= 80:
+                  return "✅ Very Good"
+              if score >= 75:
+                  return "👍 Passed"
+              if score >= 60:
+                  return "⚠️ Needs Improvement"
+              return "❌ Needs Revision"
+
+          runner_temp = os.environ.get("RUNNER_TEMP", "/tmp")
+          work_root = os.path.join(runner_temp, "pr_grading")
+          manifest_path = os.path.join(work_root, "manifest.json")
+
+          with open(manifest_path, encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          grades = []
+          for entry in manifest:
+              num = entry["number"]
+              print(f"\n=== Grading PR #{num}: {entry['title']} (@{entry['author']}) ===")
+              if entry.get("fetch_error"):
+                  t1 = [make_check("1.0", "Fetch PR", False, 30, f"Fetch error: {entry['fetch_error']}")]
+                  t2 = [make_check("2.0", "Fetch PR", False, 30, f"Fetch error: {entry['fetch_error']}")]
+                  t3 = [make_check("3.0", "Fetch PR", False, 40, f"Fetch error: {entry['fetch_error']}")]
+              else:
+                  t1 = grade_task1(entry["dir"])
+                  t2 = grade_task2(entry["dir"])
+                  t3 = grade_task3(entry["dir"])
+
+              s1 = sum(c["earned"] for c in t1)
+              s2 = sum(c["earned"] for c in t2)
+              s3 = sum(c["earned"] for c in t3)
+              total = s1 + s2 + s3
+              rating = rating_label(total)
+
+              print(f"PR #{num} Score: {total}/100 (Task 1: {s1}/30, Task 2: {s2}/30, Task 3: {s3}/40) — {rating}")
+              grades.append({
+                  "number": num,
+                  "title": entry["title"],
+                  "author": entry["author"],
+                  "html_url": entry["html_url"],
+                  "head_sha": entry["head_sha"],
+                  "task1_score": s1,
+                  "task2_score": s2,
+                  "task3_score": s3,
+                  "total_score": total,
+                  "rating": rating,
+                  "tasks": [
+                      {"name": "Task 1 (Task_1.py)", "score": s1, "max_points": 30, "checks": t1},
+                      {"name": "Task 2 (Task_2.py)", "score": s2, "max_points": 30, "checks": t2},
+                      {"name": "Task 3 (Task_3.py)", "score": s3, "max_points": 40, "checks": t3},
+                  ],
+              })
+
+          grades_path = os.path.join(work_root, "grades.json")
+          with open(grades_path, "w", encoding="utf-8") as f:
+              json.dump(grades, f, indent=2)
+          PYEOF
+
+      - name: Publish Gradebook Summary & Post PR Comments
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          POST_COMMENTS: ${{ github.event_name == 'pull_request_target' && 'true' || inputs.post_comments }}
+        run: |
+          python - <<'PYEOF'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          MARKER = "<!-- it5-activity-autograder -->"
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          event_name = os.environ["EVENT_NAME"]
+          post_comments = str(os.environ.get("POST_COMMENTS", "true")).lower() == "true"
+
+          runner_temp = os.environ.get("RUNNER_TEMP", "/tmp")
+          grades_path = os.path.join(runner_temp, "pr_grading", "grades.json")
+
+          if not os.path.isfile(grades_path):
+              print("No grades.json found.")
+              sys.exit(1)
+
+          with open(grades_path, encoding="utf-8") as f:
+              grades = json.load(f)
+
+          def clean_cell(text):
+              return " ".join(str(text).splitlines()).replace("|", "\\|")
+
+          def gh_request(method, url, payload=None):
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                      "User-Agent": "it5-pr-autograder",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def build_pr_comment(g):
+              sha_short = g["head_sha"][:7] if g["head_sha"] else "unknown"
+              lines = [
+                  MARKER,
+                  "## IT-5 Activity Autograder Report",
+                  "",
+                  f"### Final Score: **{g['total_score']} / 100** — {g['rating']}",
+                  "",
+                  "| Task | Score | Status |",
+                  "| :--- | :---: | :---: |",
+              ]
+              for t in g["tasks"]:
+                  status = "✅ Full" if t["score"] == t["max_points"] else ("⚠️ Partial" if t["score"] > 0 else "❌ 0 pts")
+                  lines.append(f"| {t['name']} | **{t['score']} / {t['max_points']}** | {status} |")
+
+              lines.append("")
+              for t in g["tasks"]:
+                  lines.append(f"#### {t['name']} ({t['score']} / {t['max_points']} pts)")
+                  lines.append("")
+                  lines.append("| Check | Points | Result | Details |")
+                  lines.append("| :--- | :---: | :---: | :--- |")
+                  for c in t["checks"]:
+                      pts_str = "prereq" if c["max_points"] == 0 else f"{c['earned']} / {c['max_points']}"
+                      icon = "✅ Pass" if c["passed"] else "❌ Fail"
+                      lines.append(f"| {c['code']} {clean_cell(c['name'])} | {pts_str} | {icon} | {clean_cell(c['detail'])} |")
+                  lines.append("")
+
+              lines.append(f"_Evaluated commit `{sha_short}` automatically by IT-5 PR Autograder._")
+              return "\n".join(lines)
+
+          def upsert_comment(pr_num, body):
+              comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100"
+              existing = gh_request("GET", comments_url)
+              existing_id = None
+              for c in existing:
+                  if MARKER in (c.get("body") or ""):
+                      existing_id = c["id"]
+                      break
+              if existing_id:
+                  gh_request(
+                      "PATCH",
+                      f"https://api.github.com/repos/{repo}/issues/comments/{existing_id}",
+                      {"body": body},
+                  )
+                  print(f"Updated grade comment on PR #{pr_num}.")
+              else:
+                  gh_request(
+                      "POST",
+                      f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments",
+                      {"body": body},
+                  )
+                  print(f"Posted new grade comment on PR #{pr_num}.")
+
+          # Build Class Gradebook for GitHub Actions Summary
+          summary_lines = [
+              "## IT-5 Activity — Pull Request Gradebook (100 Points)",
+              "",
+              f"**Graded Pull Requests:** `{len(grades)}`",
+              "",
+              "| PR | Title | Student | Task 1 (/30) | Task 2 (/30) | Task 3 (/40) | Total (/100) | Rating |",
+              "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
+          ]
+
+          csv_lines = ["PR,Title,Student,Task_1,Task_2,Task_3,Total_100,Rating"]
+
+          for g in grades:
+              pr_link = f"[#{g['number']}]({g['html_url']})" if g["html_url"] else f"#{g['number']}"
+              summary_lines.append(
+                  f"| {pr_link} | {clean_cell(g['title'])} | @{g['author']} "
+                  f"| {g['task1_score']} | {g['task2_score']} | {g['task3_score']} "
+                  f"| **{g['total_score']}** | {g['rating']} |"
+              )
+              title_csv = g["title"].replace('"', '""')
+              csv_lines.append(
+                  f"{g['number']},\"{title_csv}\",{g['author']},"
+                  f"{g['task1_score']},{g['task2_score']},{g['task3_score']},{g['total_score']},\"{g['rating']}\""
+              )
+
+              if post_comments:
+                  try:
+                      upsert_comment(g["number"], build_pr_comment(g))
+                  except urllib.error.HTTPError as exc:
+                      print(f"Warning: could not comment on PR #{g['number']}: HTTP {exc.code} {exc.reason}")
+                  except Exception as exc:
+                      print(f"Warning: could not comment on PR #{g['number']}: {exc}")
+
+          summary_lines.extend([
+              "",
+              "<details>",
+              "<summary>Copy-Paste CSV (for Google Classroom / Excel)</summary>",
+              "",
+              "```csv",
+              *csv_lines,
+              "```",
+              "</details>",
+              "",
+          ])
+
+          # Include detailed breakdown when grading a single PR
+          if len(grades) == 1:
+              summary_lines.append("---")
+              summary_lines.append("")
+              summary_lines.append(build_pr_comment(grades[0]))
+
+          report = "\n".join(summary_lines)
+          print("\n" + report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(report + "\n")
+
+          # For single-PR auto checks, mark failed when < 100 so PR check badge reflects completion.
+          # For manual batch grading (workflow_dispatch), exit 0 so the gradebook job completes cleanly.
+          if event_name == "pull_request_target" and grades and grades[0]["total_score"] < 100:
+              sys.exit(1)
+          sys.exit(0)
+          PYEOF

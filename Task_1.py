@@ -14,13 +14,13 @@ for item, price in menu.items():
 
 number = int(input("\nEnter number of order attempts: "))
 
-for i in range(1, number):
+for i in range(1, attempts + 1):
 
     print("\nOrder", i)
 
     item = input("Enter item name: ").title()
 
-    if item in menu:
+    if item not in menu:
         print("Item not available!")
         continue
 
